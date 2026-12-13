@@ -1,13 +1,20 @@
 # Solitaire
 
-*Klondike for your terminal: build every suit from ace to king. Built with
-[MinUI](https://crates.io/crates/minui).*
+*Klondike for your terminal: build every suit from ace to king. Built with [MinUI](https://crates.io/crates/minui).*
 
 This is the solitaire most people know. Seven piles are dealt in a triangle with only their top
-cards face up, and you work every card onto four foundations, one per suit, ace first. Pick cards
-up with a key and put them down with another, and the game handles the rest: it turns over
-uncovered cards, finds where a card fits when you're not sure, and plays the last cards home for
-you once everything is face up.
+cards face up, and you work every card onto four foundations, one per suit, ace first. The game
+handles the busywork: it turns over uncovered cards, finds where a card fits when you're not sure,
+and plays the last cards home once everything is face up. Some deals just won't come out, but
+that's what undo is for!
+
+<p align="center">
+  <img src="assets/main.png" alt="The Solitaire title screen: the name in big block letters above the four kings" width="100%">
+</p>
+
+<p align="center">
+  <img src="assets/mid-game.png" alt="A deal 45 moves in: four cards home, the progress squares just starting to fill, and the stock on its second pass" width="100%">
+</p>
 
 ## Quick start
 
@@ -160,8 +167,8 @@ held = "orange"
   the game opens, with a message naming the file and the key at fault.
 
 The palette keys match those of [Cloak](https://github.com/JackDerksen/cloak), so a Cloak theme's
-`[palette]` table can be pasted under `[theme]` as it is, or Cloak can write Solitaire's theme for you
-once the config file exists.
+`[palette]` table can be pasted under `[theme]` as it is, or Cloak can write Solitaire's theme for
+you once the config file exists.
 
 ## Strategy tips
 
@@ -174,6 +181,14 @@ once the config file exists.
 - **Pick your king.** When a space opens and two kings are waiting, choose the one whose colour
   suits the queens you can see.
 - **Undo is there to learn from.** Try a line, and if it goes nowhere, take it back.
+
+## More card games
+
+Solitaire has two siblings for your terminal, built on the same engine:
+
+- **[Scoundrel](https://github.com/JackDerksen/scoundrel)**, a solo dungeon crawl through 44
+  cards, where monsters hit hard and weapons wear out.
+- **Golf**, a quick patience game: clear seven columns onto one pile, a rank up or down at a time.
 
 ## Credits
 
