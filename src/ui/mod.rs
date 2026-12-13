@@ -74,6 +74,7 @@ enum Action {
     Move(Dir),
     Confirm,
     NewGame,
+    Replay,
     ToggleRules,
     Quit,
 }
@@ -130,6 +131,8 @@ pub struct App {
     title_start: f32,
     show_rules: bool,
     game: Game,
+    // Keep the opening state, including deal events, for exact replays.
+    opening: Game,
     /// The game before each move, for undo.
     history: Vec<Game>,
     undos: u32,
@@ -168,11 +171,15 @@ pub struct App {
 
 impl App {
     pub fn new(config: Config) -> Self {
+        let game = Game::shuffled(config.draw);
+        Self::with_game(config, game)
+    }
+
+    fn with_game(config: Config, game: Game) -> Self {
         let clock = Instant::now();
         let mut theme = config.theme;
         theme.back = config.card_back.unwrap_or_else(|| CardBack::random(None));
         let reduced_motion = config.reduced_motion;
-        let draw = config.draw;
         Self {
             config,
             theme,
@@ -185,7 +192,8 @@ impl App {
             title_start: if reduced_motion { -100.0 } else { 0.0 },
             show_rules: false,
             // The deal's events wait until the game starts, so it plays out on screen.
-            game: Game::shuffled(draw),
+            opening: game.clone(),
+            game,
             history: Vec::new(),
             undos: 0,
             started: None,
@@ -377,6 +385,7 @@ impl App {
         }
         if self.result_start.is_some() {
             return match key {
+                KeyKind::Char('p') => Some(Action::Replay),
                 KeyKind::Enter | KeyKind::Char(' ' | 'n' | 'r') => Some(Action::NewGame),
                 KeyKind::Char('q') => Some(Action::Quit),
                 KeyKind::Char('?') => Some(Action::ToggleRules),
@@ -411,6 +420,7 @@ impl App {
                 KeyKind::Down | KeyKind::Char('j') => Some(Action::Move(Dir::Down)),
                 KeyKind::Enter => Some(Action::Confirm),
                 KeyKind::Escape => Some(Action::Cancel),
+                KeyKind::Char('p') => Some(Action::Replay),
                 KeyKind::Char('r') => Some(Action::NewGame),
                 KeyKind::Char('q') => Some(Action::Quit),
                 KeyKind::Char('?') => Some(Action::ToggleRules),
@@ -583,11 +593,18 @@ impl App {
                     self.quit = true;
                 }
             }
+            Action::Replay => {
+                if self.needs_confirm() && !self.confirmed(Action::Replay) {
+                    self.arm_confirm(Action::Replay, "Press P again to replay this deal.");
+                } else {
+                    self.start_game(true);
+                }
+            }
             Action::NewGame => {
                 if self.needs_confirm() && !self.confirmed(Action::NewGame) {
                     self.arm_confirm(Action::NewGame, "Press R again to abandon this deal.");
                 } else {
-                    self.start_game();
+                    self.start_game(false);
                 }
             }
             Action::Pick(spot) => self.pick(spot, None),
@@ -1106,7 +1123,7 @@ impl App {
         self.cursor = Some(next);
     }
 
-    fn start_game(&mut self) {
+    fn start_game(&mut self, replay: bool) {
         let th = self.theme;
         let config = self.config.clone();
         let clock = self.clock;
@@ -1114,12 +1131,16 @@ impl App {
         let from_title = self.screen == Screen::Title;
         *self = Self {
             canvas: std::mem::replace(&mut self.canvas, Canvas::new()),
-            ..Self::new(config)
+            ..if replay || from_title {
+                Self::with_game(config, self.opening.clone())
+            } else {
+                Self::new(config)
+            }
         };
-        // The first deal keeps the design the title screen showed; every later deal gets a
+        // The first deal keeps the design the title screen showed; each newly shuffled deal gets a
         // fresh one, never the one just played with.
         if self.config.card_back.is_none() {
-            self.theme.back = if from_title {
+            self.theme.back = if from_title || replay {
                 last_back
             } else {
                 CardBack::random(Some(last_back))
@@ -1129,10 +1150,12 @@ impl App {
         self.tick_clock();
         self.last_tick = self.now;
         self.screen = Screen::Play;
-        self.log_line(vec![(
-            "Fresh deal. Build every suit from ace to king.".into(),
-            th.text,
-        )]);
+        let opening = if replay {
+            "Same deal again, from the top."
+        } else {
+            "Fresh deal. Build every suit from ace to king."
+        };
+        self.log_line(vec![(opening.into(), th.text)]);
         let before = self.game.clone();
         self.absorb_events(&before, self.now);
     }
@@ -1448,5 +1471,73 @@ fn suit_name(suit: crate::card::Suit) -> &'static str {
         crate::card::Suit::Hearts => "hearts",
         crate::card::Suit::Clubs => "clubs",
         crate::card::Suit::Diamonds => "diamonds",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_restores_the_opening_and_draw_order() {
+        let mut app = App::new(Config {
+            reduced_motion: true,
+            ..Config::default()
+        });
+        app.update(Event::Enter);
+        let back = app.theme.back;
+        let stock = app.game.stock_cards().to_vec();
+        let table = app.game.table();
+        app.update(Event::Character('d'));
+        if app.needs_confirm() {
+            app.update(Event::Character('p'));
+            assert_eq!(app.history.len(), 1);
+        }
+        app.update(Event::Character('p'));
+        assert_eq!(app.game.stock_cards(), stock);
+        assert_eq!(app.game.table(), table);
+        assert!(app.started.is_none());
+        assert!(app.history.is_empty());
+        assert_eq!(app.theme.back, back);
+        assert!(app.confirm.is_none());
+        assert!(app.sprites.is_empty());
+    }
+
+    #[test]
+    fn result_only_accepts_panel_clicks_after_resize() {
+        let mut app = App::new(Config::default());
+        app.update(Event::Enter);
+        app.finish_animations();
+        app.result_start = Some(app.now);
+        for (w, h) in [(80, 24), (120, 40)] {
+            app.canvas.reset(w, h, app.theme.canvas);
+            app.draw_frame();
+            assert_eq!(app.hits.len(), 3);
+            let (rect, _) = app
+                .hits
+                .iter()
+                .find(|(_, action)| *action == Action::Replay)
+                .unwrap();
+            assert_eq!(app.click_action(rect.x, rect.y), Some(Action::Replay));
+        }
+    }
+
+    #[test]
+    fn compact_footer_keeps_replay_and_quit_on_screen() {
+        let mut app = App::new(Config::default());
+        app.update(Event::Enter);
+        app.finish_animations();
+        let (w, h) = layout::Layout::min_size();
+        let layout = layout::Layout::compute(w as u16, h as u16).unwrap();
+        for action in [Action::Replay, Action::NewGame, Action::Quit] {
+            app.confirm = Some((action, app.now + 1.0));
+            app.canvas.reset(w as u16, h as u16, app.theme.canvas);
+            app.hits.clear();
+            app.draw_frame();
+            for button in [Action::Replay, Action::NewGame, Action::Quit] {
+                let (rect, _) = app.hits.iter().find(|(_, a)| *a == button).unwrap();
+                assert!(rect.right() <= layout.content.right());
+            }
+        }
     }
 }

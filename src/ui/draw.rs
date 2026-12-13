@@ -180,6 +180,31 @@ impl App {
         }
     }
 
+    /// Use the existing header row so compact tables keep all their card space.
+    fn draw_progress(&mut self, l: &Layout, label: &str, done: usize, total: usize) {
+        let th = self.theme;
+        let c = l.content;
+        let cx = c.x + c.w / 2;
+        let y = l.header_y;
+        let caption = format!("{label} {done:2}/{total}");
+        // Reserve 22 cells on each side for the title and counters.
+        let width = (c.w - 44 - caption.len() as i32 - 2).min(18);
+        if width >= 6 {
+            let x = cx - (width + 2 + caption.len() as i32) / 2;
+            let filled = done * width as usize / total;
+            for i in 0..width {
+                let (ch, colour) = if i < filled as i32 {
+                    ('━', th.highlight)
+                } else {
+                    ('─', th.mid_gray)
+                };
+                self.canvas.put(x + i, y, ch, colour);
+            }
+            self.canvas.text(x + width + 2, y, &caption, th.text_muted);
+        }
+        self.draw_rule(c.x, y + 1, c.w);
+    }
+
     fn draw_too_small(&mut self) {
         let th = self.theme;
         let (w, h) = (self.canvas.width(), self.canvas.height());
@@ -359,7 +384,17 @@ impl App {
             &right,
             c.right(),
         );
-        self.draw_rule(c.x, l.header_y + 1, c.w);
+        let incoming = self
+            .sprites
+            .iter()
+            .filter(|s| matches!(s.to, Anchor::Foundation(_)) && self.now < s.end())
+            .count();
+        self.draw_progress(
+            l,
+            "home",
+            self.game.cards_home().saturating_sub(incoming),
+            52,
+        );
 
         // Cards in flight are drawn where they're going only once they land.
         let now = self.now;
@@ -728,9 +763,9 @@ impl App {
             None => Badge::Lit,
         };
         self.draw_badge(l.waste.0, y, w, "w", waste);
-        for i in 0..4 {
+        for (i, &(x, _)) in l.foundations.iter().enumerate() {
             let badge = self.badge_for(Spot::Foundation(i));
-            self.draw_badge(l.foundations[i].0, y, w, "f", badge);
+            self.draw_badge(x, y, w, "f", badge);
         }
     }
 
@@ -789,6 +824,7 @@ impl App {
         let from = self.anchor_pos(l, s.from);
         let to = self.anchor_pos(l, s.to);
         let (x, y, mut look) = s.pose(self.now, from, to);
+        let y = y.max(l.header_y + 2);
         look.stacked = true;
         art::draw_card(&mut self.canvas, &th, x, y, l.card, s.card, look);
     }
@@ -848,11 +884,12 @@ impl App {
             .map(|(a, _)| a);
         let label = |action: Action, normal: &'static str| -> (&'static str, Option<Rgb>) {
             if confirm == Some(action) {
-                ("again to confirm", Some(th.warning))
+                ("again", Some(th.warning))
             } else {
                 (normal, None)
             }
         };
+        let (replay, replay_color) = label(Action::Replay, "replay");
         let (restart, restart_color) = label(Action::NewGame, "new deal");
         let (quit, quit_color) = label(Action::Quit, "quit");
 
@@ -860,10 +897,18 @@ impl App {
             Button::new("u", "undo", Action::Undo).enabled(playing && !self.history.is_empty()),
             Button::new("t", "hint", Action::Hint).enabled(playing),
             Button::new("?", "rules", Action::ToggleRules),
+            Button::new("p", replay, Action::Replay).color(replay_color),
             Button::new("r", restart, Action::NewGame).color(restart_color),
             Button::new("q", quit, Action::Quit).color(quit_color),
         ];
-        let gap = 3;
+        // Keep spacing stable when a button changes to its confirmation prompt.
+        let gap = if c.w >= 76 {
+            3
+        } else if c.w >= 70 {
+            2
+        } else {
+            1
+        };
         let mut x = c.x;
         for b in &buttons {
             x += self.draw_button(x, l.footer_y, b) + gap;
@@ -879,7 +924,39 @@ impl App {
 
     // ---- Overlays ----
 
+    /// Two staggered pairs of bursts behind the victory panel.
+    fn draw_sparks(&mut self, panel: Rect, t: f32) {
+        let th = self.theme;
+        for burst in 0..4 {
+            let p = t - 0.15 * burst as f32;
+            if !(0.0..1.0).contains(&p) {
+                continue;
+            }
+            let x = if burst % 2 == 0 {
+                panel.x
+            } else {
+                panel.right() - 1
+            };
+            let y = panel.y + if burst < 2 { 4 } else { panel.h - 5 };
+            for i in 0..18 {
+                let angle = std::f32::consts::TAU * i as f32 / 18.0;
+                let radius = ease_out_cubic(p) * (5 + i % 4) as f32;
+                let dx = 2.0 * radius * angle.cos();
+                let dy = radius * angle.sin() + 6.0 * p * p;
+                let colour = [th.highlight, th.text, th.card_focus][i % 3];
+                let ch = if p < 0.4 { '✦' } else { '·' };
+                self.canvas.put(
+                    x + dx.round() as i32,
+                    y + dy.round() as i32,
+                    ch,
+                    colour.mix(th.canvas, p * p),
+                );
+            }
+        }
+    }
+
     fn draw_result(&mut self) {
+        self.hits.clear();
         let th = self.theme;
         let Some(start) = self.result_start else {
             return;
@@ -895,6 +972,9 @@ impl App {
         let px = (w - pw) / 2;
         let py = (h - ph) / 2 + ((1.0 - a) * 2.0).round() as i32;
         let panel = Rect::new(px, py, pw, ph);
+        if !self.config.reduced_motion {
+            self.draw_sparks(panel, t);
+        }
         art::draw_panel(&mut self.canvas, panel, th.surface, th.mid_gray);
         let cx = px + pw / 2;
 
@@ -948,7 +1028,8 @@ impl App {
             cx,
             py + 15,
             &[
-                Button::new("enter", "deal again", Action::NewGame),
+                Button::new("enter", "new deal", Action::NewGame),
+                Button::new("p", "replay", Action::Replay),
                 Button::new("q", "quit", Action::Quit),
             ],
         );
@@ -1015,7 +1096,10 @@ impl App {
             vec![],
             vec![
                 span("Keys   ", t),
-                span("1-7 piles   w waste   f home   d draw   u undo   t hint", m),
+                span(
+                    "1-7 piles  w waste  f home  d draw  u undo  t hint  p replay",
+                    m,
+                ),
             ],
             vec![span(
                 "       arrows and enter work too, and so does the mouse: click or drag.",

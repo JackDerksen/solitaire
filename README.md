@@ -76,6 +76,7 @@ fit best: home to their foundation if they can, otherwise onto another pile.
 | `↑` `↓` while holding | Take one more card from the pile, or one fewer |
 | `Esc` | Put the held cards back |
 | `?` | Rules |
+| `p` | Replay the same deal from the beginning (press twice to confirm an active deal, once if stuck) |
 | `r` | New deal (press twice, so you don't throw away a good deal) |
 | `q` | Quit (also press twice) |
 | `Ctrl+C` / `Ctrl+Q` | Quit right away |
