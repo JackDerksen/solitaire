@@ -1,0 +1,16 @@
+[package]
+name = "solitaire"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Klondike solitaire for the terminal. Built with MinUI."
+
+[dependencies]
+minui = "0.9.0"
+rand = "0.10"
+toml = { version = "1", default-features = false, features = ["parse", "display", "serde", "std"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
