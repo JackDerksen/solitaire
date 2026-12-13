@@ -15,6 +15,7 @@ mod canvas;
 mod draw;
 mod layout;
 
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use minui::{Event, KeyKind, UpdateAction, Window};
@@ -22,8 +23,8 @@ use minui::{Event, KeyKind, UpdateAction, Window};
 use crate::card::Card;
 use crate::config::Config;
 use crate::game::{
-    DrawError, Event as GameEvent, FOUNDATION_SUITS, Game, MoveError, PILES, Phase, Spot,
-    foundation_for,
+    DrawError, Event as GameEvent, FOUNDATION_SUITS, Game, Hint, MoveError, PILES, Phase, Spot,
+    Table, foundation_for,
 };
 use crate::theme::{CardBack, Rgb, Theme};
 use anim::{Anchor, Cue, Motion, Pulse, Sprite};
@@ -43,6 +44,13 @@ const FINISH_STAGGER: f32 = 0.06;
 const CONFIRM_WINDOW: f32 = 2.5;
 /// Undo steps kept.
 const HISTORY: usize = 1000;
+/// Rows between cards dragged together.
+const DRAG_STEP: i32 = 2;
+/// Seconds a foundation glows after a card lands on it, and after a king completes it.
+const LAND_GLOW: f32 = 0.35;
+const SUIT_GLOW: f32 = 0.9;
+/// Seconds a hint's highlight stays up before fading.
+const HINT_TIME: f32 = 2.5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Screen {
@@ -61,6 +69,7 @@ enum Action {
     Home,
     Draw,
     Undo,
+    Hint,
     Cancel,
     Move(Dir),
     Confirm,
@@ -83,6 +92,23 @@ struct Held {
     from: Spot,
     /// For a pile, the row the run starts at; `None` lets the destination decide.
     row: Option<usize>,
+}
+
+/// Cards being dragged with the mouse.
+#[derive(Clone, Copy, Debug)]
+struct Drag {
+    /// Where the mouse holds the first card, from its top left corner.
+    grab: (i32, i32),
+    /// Where the mouse went down, and where it is now.
+    start: (i32, i32),
+    at: (i32, i32),
+}
+
+impl Drag {
+    /// A press only becomes a drag once the mouse moves.
+    fn moved(&self) -> bool {
+        self.at != self.start
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -119,10 +145,17 @@ pub struct App {
     flips: Vec<(Card, f32)>,
     cues: Vec<(f32, Cue)>,
     flash: (Rgb, f32, Pulse),
+    /// When a card last landed on each foundation, and whether it finished the suit.
+    landings: [Option<(f32, bool)>; 4],
     result_start: Option<f32>,
 
     // Interaction
     held: Option<Held>,
+    drag: Option<Drag>,
+    /// The hint on show, and when it was asked for.
+    hint: Option<(Hint, f32)>,
+    /// Whether the game is out of useful moves.
+    stuck: bool,
     cursor: Option<Spot>,
     cursor_from_mouse: bool,
     confirm: Option<(Action, f32)>,
@@ -162,8 +195,12 @@ impl App {
             flips: Vec::new(),
             cues: Vec::new(),
             flash: (theme.held, 0.0, Pulse::IDLE),
+            landings: [None; 4],
             result_start: None,
             held: None,
+            drag: None,
+            hint: None,
+            stuck: false,
             cursor: None,
             cursor_from_mouse: false,
             confirm: None,
@@ -213,8 +250,31 @@ impl App {
                 return UpdateAction::Redraw;
             }
             Event::MouseClick { x, y, .. } => {
-                self.on_mouse_move(x as i32, y as i32);
-                self.click_action(x as i32, y as i32)
+                let (x, y) = (x as i32, y as i32);
+                self.on_mouse_move(x, y);
+                let grabbed = self.hit_rect(x, y);
+                let action = self.click_action(x, y);
+                if let Some(action) = action {
+                    self.act(action);
+                }
+                self.start_drag(grabbed, (x, y));
+                return if self.quit {
+                    UpdateAction::Exit
+                } else {
+                    UpdateAction::Redraw
+                };
+            }
+            Event::MouseDrag { x, y, .. } => {
+                let (x, y) = (x as i32, y as i32);
+                self.on_mouse_move(x, y);
+                if let Some(drag) = self.drag.as_mut() {
+                    drag.at = (x, y);
+                }
+                return UpdateAction::Redraw;
+            }
+            Event::MouseRelease { x, y, .. } => {
+                self.end_drag(x as i32, y as i32);
+                return UpdateAction::Redraw;
             }
             Event::Resize { .. } => return UpdateAction::Redraw,
             _ => None,
@@ -278,6 +338,12 @@ impl App {
             || self.flash.2.strength(now) > 0.0
             || (self.screen == Screen::Title && now - self.title_start < 3.0)
             || self.result_start.is_some_and(|t| now - t < 1.5)
+            || self.hint.is_some_and(|(_, t)| now - t < HINT_TIME + 0.5)
+            || self
+                .landings
+                .iter()
+                .flatten()
+                .any(|&(t, _)| now - t < SUIT_GLOW + 0.1)
             || self.log.last().is_some_and(|l| now - l.at < 0.4)
     }
 
@@ -336,6 +402,7 @@ impl App {
                 KeyKind::Char('f') => Some(Action::Home),
                 KeyKind::Char('d' | ' ') => Some(Action::Draw),
                 KeyKind::Char('u') | KeyKind::Backspace => Some(Action::Undo),
+                KeyKind::Char('t') => Some(Action::Hint),
                 KeyKind::Left | KeyKind::Char('h') => Some(Action::Move(Dir::Left)),
                 KeyKind::Right | KeyKind::Char('l') | KeyKind::Tab => {
                     Some(Action::Move(Dir::Right))
@@ -357,6 +424,111 @@ impl App {
             return Some(Action::ToggleRules);
         }
         self.hit(x, y)
+    }
+
+    fn hit_rect(&self, x: i32, y: i32) -> Option<(Rect, Action)> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(x, y))
+            .copied()
+    }
+
+    /// After a press that picked cards up, gets ready to drag them.
+    fn start_drag(&mut self, grabbed: Option<(Rect, Action)>, at: (i32, i32)) {
+        self.drag = None;
+        let (Some(held), Some((rect, action))) = (self.held, grabbed) else {
+            return;
+        };
+        let on_held = match action {
+            Action::PickCard(p, _) => held.from == Spot::Pile(p),
+            Action::Pick(spot) => held.from == spot,
+            _ => false,
+        };
+        if on_held {
+            self.drag = Some(Drag {
+                grab: (at.0 - rect.x, (at.1 - rect.y).min(1)),
+                start: at,
+                at,
+            });
+        }
+    }
+
+    /// The cards being dragged, once the mouse has moved.
+    fn dragged_cards(&self) -> Vec<Card> {
+        match (self.drag, self.held) {
+            (Some(drag), Some(held)) if drag.moved() => self
+                .game
+                .cards_at(held.from, self.held_row(held))
+                .map(<[Card]>::to_vec)
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The top left corner of the first dragged card.
+    fn drag_origin(&self) -> (i32, i32) {
+        match self.drag {
+            Some(d) => (d.at.0 - d.grab.0, d.at.1 - d.grab.1),
+            None => (0, 0),
+        }
+    }
+
+    /// Letting go of dragged cards puts them down where they're dropped, or sends them back.
+    fn end_drag(&mut self, x: i32, y: i32) {
+        let cards = self.dragged_cards();
+        let origin = self.drag_origin();
+        let Some(_) = self.drag.take() else {
+            return;
+        };
+        let Some(held) = self.held else {
+            return;
+        };
+        if cards.is_empty() {
+            // A press and release in one place: the cards stay held for a click elsewhere.
+            return;
+        }
+        let target = match self.hit(x, y) {
+            Some(Action::Pick(spot)) => Some(spot),
+            Some(Action::PickCard(p, _)) => Some(Spot::Pile(p)),
+            _ => None,
+        };
+        let moves = self.game.stats().moves;
+        if let Some(to) = target.filter(|&to| to != held.from && to != Spot::Stock) {
+            self.finish_animations();
+            self.held = None;
+            self.put_down(
+                Held {
+                    from: held.from,
+                    row: Some(self.held_row(held)),
+                },
+                to,
+            );
+        }
+        let placed = self.game.stats().moves != moves;
+        self.held = None;
+        // The cards fly on from where they were let go: to their new place, or back home.
+        if placed {
+            for sprite in &mut self.sprites {
+                if let Some(k) = cards.iter().position(|&c| c == sprite.card) {
+                    sprite.from = Anchor::At(origin.0, origin.1 + k as i32 * DRAG_STEP);
+                }
+            }
+        } else {
+            let places = card_places(&self.game);
+            for (k, &card) in cards.iter().enumerate() {
+                if let Some(&(_, Some(to), _)) = places.iter().find(|(c, _, _)| *c == card) {
+                    self.sprites.push(Sprite {
+                        card,
+                        from: Anchor::At(origin.0, origin.1 + k as i32 * DRAG_STEP),
+                        to,
+                        start: self.now,
+                        dur: self.d(MOVE_TIME),
+                        motion: Motion::Fly,
+                    });
+                }
+            }
+        }
     }
 
     fn hit(&self, x: i32, y: i32) -> Option<Action> {
@@ -395,6 +567,7 @@ impl App {
                 | Action::Home
                 | Action::Draw
                 | Action::Undo
+                | Action::Hint
                 | Action::Confirm
         ) && self.screen == Screen::Play
         {
@@ -425,6 +598,7 @@ impl App {
                 self.draw_card();
             }
             Action::Undo => self.undo(),
+            Action::Hint => self.show_hint(),
             Action::Cancel => {
                 if self.held.take().is_none() {
                     self.cursor = None;
@@ -441,7 +615,10 @@ impl App {
 
     /// A game counts as started, and worth confirming before throwing away, after one move.
     fn needs_confirm(&self) -> bool {
-        self.screen == Screen::Play && self.game.phase() == Phase::Playing && self.started.is_some()
+        self.screen == Screen::Play
+            && self.game.phase() == Phase::Playing
+            && self.started.is_some()
+            && !self.stuck
     }
 
     fn confirmed(&self, action: Action) -> bool {
@@ -497,20 +674,33 @@ impl App {
                 from: spot,
                 row: None,
             });
+            self.say_held();
             return;
         }
         self.held = Some(Held { from: spot, row });
-        if !self.cursor_from_mouse {
+        // A cursor already on screen follows along; number keys alone never summon one.
+        if !self.cursor_from_mouse && self.cursor.is_some() {
             self.cursor = Some(spot);
         }
-        // Say what's held, since a coloured border is easy to miss.
-        let th = self.theme;
-        let first = match (spot, row) {
-            (Spot::Pile(p), None) => self.game.pile(p).hidden(),
+        self.say_held();
+    }
+
+    /// The first row of the held cards: a pile's whole face-up run unless a row was chosen.
+    fn held_row(&self, held: Held) -> usize {
+        match (held.from, held.row) {
             (_, Some(r)) => r,
-            (_, None) => self.game.top_row(spot).unwrap_or(0),
+            (Spot::Pile(p), None) => self.game.pile(p).hidden(),
+            (spot, None) => self.game.top_row(spot).unwrap_or(0),
+        }
+    }
+
+    /// Says what's held, since a coloured border is easy to miss.
+    fn say_held(&mut self) {
+        let th = self.theme;
+        let Some(held) = self.held else {
+            return;
         };
-        let Ok(cards) = self.game.cards_at(spot, first) else {
+        let Ok(cards) = self.game.cards_at(held.from, self.held_row(held)) else {
             return;
         };
         let (Some(&low), Some(&high)) = (cards.first(), cards.last()) else {
@@ -526,6 +716,35 @@ impl App {
         }
         spans.push((": pick where it goes.".into(), th.text_muted));
         self.log_line(spans);
+    }
+
+    /// While holding cards from a pile, up takes one more of its face-up cards and down one
+    /// fewer. Returns false at the limit, so the cursor can move on instead.
+    fn adjust_held(&mut self, dir: Dir) -> bool {
+        let Some(held) = self.held else {
+            return false;
+        };
+        let Spot::Pile(p) = held.from else {
+            return false;
+        };
+        let pile = self.game.pile(p);
+        let first = self.held_row(held);
+        let next = match dir {
+            Dir::Up => first.checked_sub(1).filter(|&r| r >= pile.hidden()),
+            Dir::Down => Some(first + 1).filter(|&r| r < pile.len()),
+            _ => None,
+        };
+        match next {
+            Some(row) => {
+                self.held = Some(Held {
+                    from: held.from,
+                    row: Some(row),
+                });
+                self.say_held();
+                true
+            }
+            None => false,
+        }
     }
 
     /// Puts the held cards down on `to`.
@@ -637,6 +856,7 @@ impl App {
                 self.record(before.clone());
                 let t = self.absorb_events(&before, self.now);
                 self.finish_if_done(t);
+                self.after_change();
             }
             Err(e) => self.warn(match e {
                 MoveError::DoesNotFit => "Those cards don't go there.",
@@ -657,6 +877,7 @@ impl App {
             Ok(()) => {
                 self.record(before.clone());
                 self.absorb_events(&before, self.now);
+                self.after_change();
             }
             Err(DrawError::Empty) => self.warn("The stock and the waste are both empty."),
             Err(DrawError::GameOver) => {}
@@ -680,7 +901,7 @@ impl App {
         }
         let th = self.theme;
         self.log_line(vec![(
-            "Everything's face up. Sending the cards home.".into(),
+            "All face up. Sending the cards home.".into(),
             th.text,
         )]);
         loop {
@@ -700,16 +921,120 @@ impl App {
         let th = self.theme;
         match self.history.pop() {
             Some(previous) => {
-                self.game = previous;
+                let before = std::mem::replace(&mut self.game, previous);
                 self.undos += 1;
                 self.held = None;
-                self.sprites.clear();
-                self.flips.clear();
                 self.log_line(vec![("Took back the last move.".into(), th.text_muted)]);
+                self.animate_change(&before);
+                self.after_change();
             }
             None => self.warn("Nothing to undo."),
         }
         self.settle_cursor();
+    }
+
+    /// Every table the game has passed through on the way here, the current one included.
+    /// Hints never lead back to one of them.
+    fn seen(&self) -> HashSet<Table> {
+        self.history
+            .iter()
+            .chain([&self.game])
+            .map(Game::table)
+            .collect()
+    }
+
+    /// Clears the hint once the table changes, and says so when the game runs out of moves.
+    fn after_change(&mut self) {
+        self.hint = None;
+        let stuck = self.game.is_stuck(&self.seen());
+        if stuck && !self.stuck {
+            self.warn("Out of useful moves: u takes moves back, r deals again.");
+        }
+        self.stuck = stuck;
+    }
+
+    /// `t`: suggests a useful move and outlines the cards it involves.
+    fn show_hint(&mut self) {
+        if !self.accepting_play() {
+            return;
+        }
+        let th = self.theme;
+        self.held = None;
+        let Some(hint) = self.game.hint(&self.seen()) else {
+            self.hint = None;
+            self.warn("Out of useful moves: u takes moves back, r deals again.");
+            return;
+        };
+        self.hint = Some((hint, self.now));
+        let muted = th.text_muted;
+        let spans = match hint {
+            Hint::Draw => vec![("Hint: draw. Something in the stock will fit.".into(), muted)],
+            Hint::Move { from, row, to } => {
+                let Some(&card) = self.game.cards_at(from, row).ok().and_then(|c| c.first()) else {
+                    return;
+                };
+                let mut spans = vec![("Hint: ".into(), muted)];
+                if matches!(from, Spot::Foundation(_)) {
+                    spans.push(("take ".into(), muted));
+                }
+                spans.push(card_span(&th, card));
+                match to {
+                    Spot::Foundation(_) => spans.push((" home.".into(), muted)),
+                    Spot::Pile(p) => match self.game.pile(p).top() {
+                        Some(top) => {
+                            spans.push((" on ".into(), muted));
+                            spans.push(card_span(&th, top));
+                            spans.push((".".into(), muted));
+                        }
+                        None => spans.push((format!(" to empty pile {}.", p + 1), muted)),
+                    },
+                    _ => {}
+                }
+                spans
+            }
+        };
+        self.log_line(spans);
+    }
+
+    /// Animates every card that moved or turned over between `before` and the game now, for
+    /// changes that skip the usual events, such as undo.
+    fn animate_change(&mut self, before: &Game) {
+        self.sprites.clear();
+        self.flips.clear();
+        let old: HashMap<Card, (Option<Anchor>, bool)> = card_places(before)
+            .into_iter()
+            .map(|(card, at, up)| (card, (at, up)))
+            .collect();
+        let dur = self.d(MOVE_TIME);
+        for (card, to, up) in card_places(&self.game) {
+            let Some(&(from, was_up)) = old.get(&card) else {
+                continue;
+            };
+            // Cards hidden under the waste fan just appear, or stay hidden.
+            let (Some(from), Some(to)) = (from, to) else {
+                continue;
+            };
+            if was_up == up && same_place(from, to) {
+                continue;
+            }
+            let motion = match (was_up, up) {
+                (true, true) => Motion::Fly,
+                (false, false) => Motion::FlyHidden,
+                (false, true) => Motion::FlyFaceUp,
+                (true, false) => Motion::FlyFaceDown,
+            };
+            self.sprites.push(Sprite {
+                card,
+                from,
+                to,
+                start: self.now,
+                dur,
+                motion,
+            });
+        }
+        if self.config.reduced_motion {
+            self.finish_animations();
+        }
     }
 
     /// Moves the cursor off a spot that no longer makes sense, after the table changes.
@@ -729,6 +1054,18 @@ impl App {
             return;
         }
         self.cursor_from_mouse = false;
+        // Up and down on the pile cards are held from change how many are held. Past the last
+        // face-up card, up carries on to the top row as usual.
+        if let Some(held) = self.held
+            && matches!(held.from, Spot::Pile(_))
+            && matches!(dir, Dir::Up | Dir::Down)
+            && self.cursor.is_none_or(|c| c == held.from)
+        {
+            if self.adjust_held(dir) || dir == Dir::Down {
+                return;
+            }
+            self.cursor.get_or_insert(held.from);
+        }
         // The top row sits over piles 1, 2 and 4-7; pile 3 has nothing above it.
         const TOP: [(Spot, usize); 6] = [
             (Spot::Stock, 0),
@@ -876,10 +1213,7 @@ impl App {
                     }
                     let passes = self.game.stats().passes;
                     self.log_line(vec![(
-                        format!(
-                            "Turned {count} cards back over into the stock. Pass {}.",
-                            passes + 1
-                        ),
+                        format!("Turned {count} cards back over. Pass {}.", passes + 1),
                         th.text_muted,
                     )]);
                 }
@@ -923,6 +1257,10 @@ impl App {
                         });
                     }
                     landed = landed.max(t + dur);
+                    if let Spot::Foundation(f) = to {
+                        let complete = self.game.foundation(f).len() == 13;
+                        self.landings[f] = Some((t + dur, complete));
+                    }
                     self.log_move(&cards, from, to);
                 }
                 GameEvent::Flipped { card, .. } => {
@@ -1046,6 +1384,57 @@ impl App {
     fn warn(&mut self, text: &str) {
         let th = self.theme;
         self.log_line(vec![(text.to_string(), th.warning)]);
+    }
+}
+
+/// Where every card is drawn, and whether it's face up. Waste cards under the fan aren't
+/// drawn, so they have no place.
+fn card_places(game: &Game) -> Vec<(Card, Option<Anchor>, bool)> {
+    let mut out = Vec::with_capacity(52);
+    // Every stock card sits in the same place; only their number shows.
+    let stock = game.stock_len();
+    out.extend(
+        game.stock_cards()
+            .iter()
+            .map(|&c| (c, Some(Anchor::Stock), false)),
+    );
+    debug_assert_eq!(out.len(), stock);
+    let waste = game.waste();
+    let under = waste.len() - game.fan_len();
+    for (i, &card) in waste.iter().enumerate() {
+        out.push((card, i.checked_sub(under).map(Anchor::Waste), true));
+    }
+    for f in 0..4 {
+        for &card in game.foundation(f) {
+            out.push((card, Some(Anchor::Foundation(f)), true));
+        }
+    }
+    for p in 0..PILES {
+        let pile = game.pile(p);
+        for (row, &card) in pile.cards().iter().enumerate() {
+            let at = Anchor::Pile {
+                pile: p,
+                row,
+                hidden: pile.hidden(),
+                len: pile.len(),
+            };
+            out.push((card, Some(at), row >= pile.hidden()));
+        }
+    }
+    out
+}
+
+/// Whether two anchors are the same spot on the table. A pile anchor's spacing can differ
+/// while the card stays put.
+fn same_place(a: Anchor, b: Anchor) -> bool {
+    match (a, b) {
+        (
+            Anchor::Pile { pile, row, .. },
+            Anchor::Pile {
+                pile: p2, row: r2, ..
+            },
+        ) => pile == p2 && row == r2,
+        _ => a == b,
     }
 }
 

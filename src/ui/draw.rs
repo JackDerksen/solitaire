@@ -4,13 +4,13 @@
 use std::collections::HashSet;
 
 use crate::card::{Card, Suit};
-use crate::game::{FOUNDATION_SUITS, PILES, Spot};
+use crate::game::{FOUNDATION_SUITS, Hint, PILES, Spot};
 
 use super::anim::{Anchor, Sprite, clamp01, ease_out_cubic, flip_look, lerp};
 use super::art::{self, CardLook, CardSize};
 use super::canvas::Rect;
 use super::layout::{Layout, Show};
-use super::{Action, App, FLIP_TIME, Screen, card_span};
+use super::{Action, App, FLIP_TIME, HINT_TIME, Screen, card_span};
 use crate::theme::Rgb;
 
 type Spans = Vec<(String, Rgb)>;
@@ -363,12 +363,15 @@ impl App {
 
         // Cards in flight are drawn where they're going only once they land.
         let now = self.now;
-        let flying: HashSet<Card> = self
+        let mut flying: HashSet<Card> = self
             .sprites
             .iter()
             .filter(|s| now < s.end())
             .map(|s| s.card)
             .collect();
+        // Cards being dragged leave their place and follow the mouse instead.
+        let dragged = self.dragged_cards();
+        flying.extend(dragged.iter().copied());
 
         self.draw_piles(l, &flying);
         self.draw_stock(l);
@@ -392,6 +395,7 @@ impl App {
             self.draw_sprite(l, s);
         }
         self.sprites = sprites;
+        self.draw_dragged(l, &dragged);
 
         self.draw_status(l);
         self.draw_footer(l);
@@ -406,10 +410,71 @@ impl App {
         }
         if self.held.is_some_and(|h| h.from == spot) {
             Some(th.held)
+        } else if self.hinted(spot) {
+            Some(self.hint_color())
         } else if self.cursor == Some(spot) {
             Some(th.card_focus)
         } else {
             None
+        }
+    }
+
+    /// A foundation's border just after a card lands on it: a brief glow, or a longer, brighter
+    /// one when a king completes the suit.
+    fn landing_glow(&self, f: usize) -> Option<Rgb> {
+        let th = self.theme;
+        let (at, complete) = self.landings[f]?;
+        let (dur, amount) = if complete {
+            (super::SUIT_GLOW, 1.0)
+        } else {
+            (super::LAND_GLOW, 0.6)
+        };
+        let e = self.now - at;
+        if !(0.0..dur).contains(&e) {
+            return None;
+        }
+        let k = 1.0 - ease_out_cubic(e / dur);
+        Some(th.card_border.mix(th.held, k * amount))
+    }
+
+    /// How strongly the hint shows: fully, then fading away.
+    fn hint_strength(&self) -> f32 {
+        match self.hint {
+            Some((_, t)) => clamp01((HINT_TIME + 0.4 - (self.now - t)) / 0.4),
+            None => 0.0,
+        }
+    }
+
+    fn hint_color(&self) -> Rgb {
+        self.theme
+            .card_border
+            .mix(self.theme.hint, self.hint_strength())
+    }
+
+    /// Whether the hint points at the top card of `spot`: where cards should go, a waste or
+    /// foundation card to move, or the stock to draw from.
+    fn hinted(&self, spot: Spot) -> bool {
+        if self.hint_strength() <= 0.0 {
+            return false;
+        }
+        match self.hint {
+            Some((Hint::Draw, _)) => spot == Spot::Stock,
+            Some((Hint::Move { from, to, .. }, _)) => {
+                spot == to || (spot == from && !matches!(from, Spot::Pile(_)))
+            }
+            None => false,
+        }
+    }
+
+    /// The first row of a pile that the hint says to move, if any.
+    fn hinted_from(&self, pile: usize) -> Option<usize> {
+        match self.hint {
+            Some((Hint::Move { from, row, .. }, _))
+                if from == Spot::Pile(pile) && self.hint_strength() > 0.0 =>
+            {
+                Some(row)
+            }
+            _ => None,
         }
     }
 
@@ -457,6 +522,7 @@ impl App {
                 art::draw_outline(&mut self.canvas, x, y, size, "", color, th.light_gray);
             }
             let held_from = self.held_from(p);
+            let hinted_from = self.hinted_from(p);
             let border = self.spot_border(Spot::Pile(p));
             let last = pile.len().saturating_sub(1);
             for (row, &card) in pile.cards().iter().enumerate() {
@@ -484,6 +550,8 @@ impl App {
                 }
                 if held_from.is_some_and(|h| row >= h) {
                     look.border = Some(th.held);
+                } else if hinted_from.is_some_and(|h| row >= h) {
+                    look.border = Some(self.hint_color());
                 } else if row == last && border.is_some() {
                     look.border = border;
                 }
@@ -596,7 +664,7 @@ impl App {
             match top {
                 Some(card) => {
                     let look = CardLook {
-                        border,
+                        border: border.or(self.landing_glow(i)),
                         ..CardLook::up()
                     };
                     art::draw_card(&mut self.canvas, &th, x, y, size, card, look);
@@ -694,8 +762,26 @@ impl App {
                 hidden,
                 len,
             } => l.pile_pos(pile, row, hidden, len),
+            Anchor::At(x, y) => (x, y),
         };
         (x as f32, y as f32)
+    }
+
+    /// The cards being dragged, under the mouse, overlapping like a pile.
+    fn draw_dragged(&mut self, l: &Layout, cards: &[Card]) {
+        let th = self.theme;
+        let (x, y) = self.drag_origin();
+        let last = cards.len().saturating_sub(1);
+        for (k, &card) in cards.iter().enumerate() {
+            let mut look = if k == last {
+                CardLook::up()
+            } else {
+                CardLook::stacked()
+            };
+            look.border = Some(th.held);
+            let cy = y + k as i32 * super::DRAG_STEP;
+            art::draw_card(&mut self.canvas, &th, x, cy, l.card, card, look);
+        }
     }
 
     fn draw_sprite(&mut self, l: &Layout, s: &Sprite) {
@@ -712,19 +798,25 @@ impl App {
         let th = self.theme;
         let c = l.content;
         let stats = self.game.stats();
-        let mut right = vec![span(
-            match self.game.draw_mode().count() {
-                1 => "draw one",
-                _ => "draw three",
-            },
-            th.text_subtle,
-        )];
-        if stats.passes > 0 {
-            right.push(span(
-                format!(" · pass {}", stats.passes + 1),
-                th.text_subtle,
-            ));
-        }
+        let right = if self.stuck && self.accepting_play() {
+            vec![span("out of moves", th.warning)]
+        } else {
+            let mut right = vec![
+                span("stock ", th.text_subtle),
+                span(self.game.stock_len().to_string(), th.text_muted),
+                span(
+                    format!(" · draw {}", self.game.draw_mode().count()),
+                    th.text_subtle,
+                ),
+            ];
+            if stats.passes > 0 {
+                right.push(span(
+                    format!(" · pass {}", stats.passes + 1),
+                    th.text_subtle,
+                ));
+            }
+            right
+        };
         let rx = c.right() - spans_width(&right);
         self.draw_spans(rx, l.status_y, &right, c.right());
 
@@ -765,8 +857,8 @@ impl App {
         let (quit, quit_color) = label(Action::Quit, "quit");
 
         let buttons = [
-            Button::new("d", "draw", Action::Draw).enabled(playing),
             Button::new("u", "undo", Action::Undo).enabled(playing && !self.history.is_empty()),
+            Button::new("t", "hint", Action::Hint).enabled(playing),
             Button::new("?", "rules", Action::ToggleRules),
             Button::new("r", restart, Action::NewGame).color(restart_color),
             Button::new("q", quit, Action::Quit).color(quit_color),
@@ -923,10 +1015,10 @@ impl App {
             vec![],
             vec![
                 span("Keys   ", t),
-                span("1-7 piles   w waste   f home   d draw   u undo", m),
+                span("1-7 piles   w waste   f home   d draw   u undo   t hint", m),
             ],
             vec![span(
-                "       arrows and enter work too, and so does the mouse.",
+                "       arrows and enter work too, and so does the mouse: click or drag.",
                 m,
             )],
         ];

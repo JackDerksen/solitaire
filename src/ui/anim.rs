@@ -44,6 +44,8 @@ pub enum Anchor {
         hidden: usize,
         len: usize,
     },
+    /// A point on screen, such as where a dragged card was let go.
+    At(i32, i32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

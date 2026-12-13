@@ -104,7 +104,7 @@ const NEUTRAL_MIX: [(&str, f32); 7] = [
 ];
 
 /// The game's colour roles, each defaulting to a palette role (or a blend of two).
-pub const ROLES: [(&str, &str); 14] = [
+pub const ROLES: [(&str, &str); 15] = [
     ("text_muted", "foreground 33% towards background"),
     ("text_subtle", "foreground 46% towards background"),
     ("shadow", "background darkened (30% dark themes, 10% light)"),
@@ -117,6 +117,7 @@ pub const ROLES: [(&str, &str); 14] = [
     ("red_suit", "red"),
     ("black_suit", "foreground"),
     ("held", "purple"),
+    ("hint", "blue"),
     ("warning", "orange"),
     ("highlight", "purple"),
 ];
@@ -238,6 +239,8 @@ pub struct Theme {
     pub black_suit: Rgb,
     /// Cards you've picked up, and the flash when the game is won.
     pub held: Rgb,
+    /// The cards a hint points out.
+    pub hint: Rgb,
     pub warning: Rgb,
     /// The title's one-off shimmer.
     pub highlight: Rgb,
@@ -332,6 +335,7 @@ impl Theme {
             red_suit: p("red"),
             black_suit: fg,
             held: p("purple"),
+            hint: p("blue"),
             warning: p("orange"),
             highlight: p("purple"),
         };
@@ -359,6 +363,7 @@ impl Theme {
                 "red_suit" => &mut theme.red_suit,
                 "black_suit" => &mut theme.black_suit,
                 "held" => &mut theme.held,
+                "hint" => &mut theme.hint,
                 "warning" => &mut theme.warning,
                 "highlight" => &mut theme.highlight,
                 _ => {
@@ -477,6 +482,7 @@ pub fn default_config_toml() -> String {
         theme.red_suit,
         theme.black_suit,
         theme.held,
+        theme.hint,
         theme.warning,
         theme.highlight,
     ];

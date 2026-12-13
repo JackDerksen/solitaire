@@ -10,6 +10,8 @@
 //! recorded as an [`Event`] for the UI to animate. It is `Clone`, so the UI can keep copies
 //! for undo.
 
+use std::collections::HashSet;
+
 use rand::seq::SliceRandom;
 
 use crate::card::{Card, Suit, standard_deck};
@@ -50,6 +52,22 @@ pub enum Spot {
     Waste,
     Foundation(usize),
     Pile(usize),
+}
+
+/// The table at one moment, for telling whether a move goes round in a circle; see
+/// [`Game::table`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Table {
+    piles: [Pile; PILES],
+    foundations: [Vec<Card>; 4],
+    left: usize,
+}
+
+/// A suggested next step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hint {
+    Move { from: Spot, row: usize, to: Spot },
+    Draw,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,7 +140,7 @@ pub struct Stats {
 }
 
 /// A tableau pile: its cards bottom to top, the first `hidden` face down.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Pile {
     cards: Vec<Card>,
     hidden: usize,
@@ -246,6 +264,11 @@ impl Game {
 
     pub fn stock_len(&self) -> usize {
         self.stock.len()
+    }
+
+    /// The stock, the next card to turn over last.
+    pub fn stock_cards(&self) -> &[Card] {
+        &self.stock
     }
 
     pub fn waste(&self) -> &[Card] {
@@ -374,6 +397,191 @@ impl Game {
             }
         }
         None
+    }
+
+    /// Stock and waste cards that drawing can bring to the top of the waste, in this pass or a
+    /// later one, if nothing else changes. Drawing one card at a time reaches them all; drawing
+    /// three reaches every third.
+    pub fn reachable(&self) -> Vec<Card> {
+        let n = self.draw.count();
+        let mut out: Vec<Card> = self.waste.last().copied().into_iter().collect();
+        let mut tops = |order: &[Card]| {
+            for (i, &card) in order.iter().enumerate() {
+                if ((i + 1) % n == 0 || i + 1 == order.len()) && !out.contains(&card) {
+                    out.push(card);
+                }
+            }
+        };
+        // The rest of this pass, then every later pass, which turns the waste back over first.
+        let this_pass: Vec<Card> = self.stock.iter().rev().copied().collect();
+        tops(&this_pass);
+        let cycle: Vec<Card> = self.waste.iter().chain(&this_pass).copied().collect();
+        tops(&cycle);
+        out
+    }
+
+    /// Whether `card` could go anywhere: its foundation or a pile.
+    fn fits_somewhere(&self, card: Card) -> bool {
+        self.can_place(&[card], Spot::Foundation(foundation_for(card.suit)))
+            || (0..PILES).any(|p| self.can_place(&[card], Spot::Pile(p)))
+    }
+
+    /// Piles to try moving cards onto, those with cards before empty ones.
+    fn targets(&self, except: usize) -> Vec<usize> {
+        let mut out: Vec<usize> = (0..PILES).filter(|&p| p != except).collect();
+        out.sort_by_key(|&p| self.piles[p].is_empty());
+        out
+    }
+
+    /// The useful moves, best first, and whether drawing is useful. Useful means it makes
+    /// progress: a card goes home, a face-down card is uncovered, the waste gets played, a pile
+    /// is cleared for a waiting king, or cards move aside to let another card go somewhere.
+    /// Shuffling runs back and forth between piles doesn't count.
+    fn useful_moves(&self) -> (Vec<(Spot, usize, Spot)>, bool) {
+        let mut moves = Vec::new();
+        let reachable = self.reachable();
+        // Whether `card` could go nowhere but onto `onto`.
+        let only_on = |card: Card, onto: Card| {
+            fits_pile(card, Some(onto))
+                && !self.can_place(&[card], Spot::Foundation(foundation_for(card.suit)))
+                && !(0..PILES).any(|p| {
+                    self.piles[p].top() != Some(onto) && self.can_place(&[card], Spot::Pile(p))
+                })
+        };
+        // Whether a stock card waits to go on `onto`.
+        let takes = |onto: Card| reachable.iter().any(|&c| only_on(c, onto));
+        // Whether a stock card, or a run that would uncover a face-down card, waits to go on
+        // `onto`.
+        let wanted = |onto: Card| {
+            takes(onto)
+                || self.piles.iter().any(|p| {
+                    p.hidden > 0 && p.cards.get(p.hidden).is_some_and(|&c| only_on(c, onto))
+                })
+        };
+
+        // A card that can go home, unless it's a pile's top card that a stock card is waiting
+        // to go on.
+        for from in [Spot::Waste].into_iter().chain((0..PILES).map(Spot::Pile)) {
+            if let Some(row) = self.top_row(from)
+                && let Ok(&[card]) = self.cards_at(from, row)
+            {
+                let home = Spot::Foundation(foundation_for(card.suit));
+                let keep = matches!(from, Spot::Pile(_)) && wanted(card);
+                if !keep && self.can_move(from, row, home) {
+                    moves.push((from, row, home));
+                }
+            }
+        }
+        // A run that uncovers a face-down card.
+        for p in 0..PILES {
+            let row = self.piles[p].hidden;
+            if row == 0 || self.piles[p].is_empty() {
+                continue;
+            }
+            for q in self.targets(p) {
+                if self.can_move(Spot::Pile(p), row, Spot::Pile(q)) {
+                    moves.push((Spot::Pile(p), row, Spot::Pile(q)));
+                }
+            }
+        }
+        // The waste card onto a pile.
+        if let Some(row) = self.top_row(Spot::Waste) {
+            for q in self.targets(PILES) {
+                if self.can_move(Spot::Waste, row, Spot::Pile(q)) {
+                    moves.push((Spot::Waste, row, Spot::Pile(q)));
+                }
+            }
+        }
+        // A whole pile onto another, clearing the space for a king that's waiting for one.
+        let king_waits = reachable.iter().any(|c| rank(*c) == 13)
+            || self
+                .piles
+                .iter()
+                .any(|p| (p.hidden.max(1)..p.len()).any(|r| rank(p.cards[r]) == 13));
+        if king_waits {
+            for p in 0..PILES {
+                if self.piles[p].hidden > 0 || self.piles[p].is_empty() {
+                    continue;
+                }
+                for q in self.targets(p) {
+                    if !self.piles[q].is_empty() && self.can_move(Spot::Pile(p), 0, Spot::Pile(q)) {
+                        moves.push((Spot::Pile(p), 0, Spot::Pile(q)));
+                    }
+                }
+            }
+        }
+        // Part of a run moved aside, so the card it uncovers can go home or take a stock card.
+        for p in 0..PILES {
+            let pile = &self.piles[p];
+            for row in pile.hidden + 1..pile.len() {
+                let bare = pile.cards[row - 1];
+                let home =
+                    rank(bare) as usize == self.foundations[foundation_for(bare.suit)].len() + 1;
+                if !(home && !wanted(bare)) && !takes(bare) {
+                    continue;
+                }
+                for q in self.targets(p) {
+                    if !self.piles[q].is_empty() && self.can_move(Spot::Pile(p), row, Spot::Pile(q))
+                    {
+                        moves.push((Spot::Pile(p), row, Spot::Pile(q)));
+                    }
+                }
+            }
+        }
+        // A foundation card taken back down, so a stock card or a run that uncovers a card
+        // can go on it.
+        for f in 0..4 {
+            let Some(&card) = self.foundations[f].last() else {
+                continue;
+            };
+            if !wanted(card) {
+                continue;
+            }
+            for q in self.targets(PILES) {
+                if !self.piles[q].is_empty() && self.can_move(Spot::Foundation(f), 0, Spot::Pile(q))
+                {
+                    moves.push((Spot::Foundation(f), 0, Spot::Pile(q)));
+                }
+            }
+        }
+        // Something in the stock will fit once it turns up.
+        let draw = reachable.iter().any(|&c| self.fits_somewhere(c));
+        (moves, draw)
+    }
+
+    /// The table as it stands: the piles, the foundations, and how many cards are left in the
+    /// stock and waste. Two moments with the same table differ only in the stock's order.
+    pub fn table(&self) -> Table {
+        Table {
+            piles: self.piles.clone(),
+            foundations: self.foundations.clone(),
+            left: self.stock.len() + self.waste.len(),
+        }
+    }
+
+    /// A useful next step, or `None` when nothing useful is left. A move that would bring back
+    /// a table in `seen` only goes round in a circle, so it isn't suggested.
+    pub fn hint(&self, seen: &HashSet<Table>) -> Option<Hint> {
+        if self.phase != Phase::Playing {
+            return None;
+        }
+        let (moves, draw) = self.useful_moves();
+        for (from, row, to) in moves {
+            let mut after = self.clone();
+            let row = match from {
+                Spot::Pile(_) => row,
+                _ => self.top_row(from).unwrap_or(row),
+            };
+            if after.move_cards(from, row, to).is_ok() && !seen.contains(&after.table()) {
+                return Some(Hint::Move { from, row, to });
+            }
+        }
+        draw.then_some(Hint::Draw)
+    }
+
+    /// True when the game isn't won and nothing useful is left to do.
+    pub fn is_stuck(&self, seen: &HashSet<Table>) -> bool {
+        self.phase == Phase::Playing && self.hint(seen).is_none()
     }
 
     /// Once the stock and waste are empty and every card is face up, the rest plays itself.
@@ -712,6 +920,113 @@ mod tests {
         assert_eq!(g.phase(), Phase::Solved);
         assert!(g.drain_events().contains(&Event::Solved));
         assert_eq!(g.draw(), Err(DrawError::GameOver));
+    }
+
+    #[test]
+    fn draw_three_reaches_every_third_card() {
+        let mut g = table();
+        g.draw = Draw::Three;
+        let cards: Vec<Card> = (2..=8).map(|r| c(Spades, r)).collect();
+        // Drawn in order 2, 3, 4, ...: the stock's top is the end of the vector.
+        g.stock = cards.iter().rev().copied().collect();
+        let reach = g.reachable();
+        for r in [4, 7, 8] {
+            assert!(reach.contains(&c(Spades, r)), "{r}");
+        }
+        assert!(!reach.contains(&c(Spades, 2)));
+        assert_eq!(table().reachable(), vec![]);
+    }
+
+    #[test]
+    fn hints_put_progress_first() {
+        let mut g = table();
+        g.piles[0] = pile(&[c(Clubs, 5), c(Hearts, 8)], 1);
+        g.piles[1] = pile(&[c(Spades, 9)], 0);
+        g.piles[2] = pile(&[c(Spades, 14)], 0);
+        // The ace goes home before anything else.
+        assert_eq!(
+            g.hint(&HashSet::new()),
+            Some(Hint::Move {
+                from: Spot::Pile(2),
+                row: 0,
+                to: Spot::Foundation(foundation_for(Spades)),
+            })
+        );
+        g.piles[2] = pile(&[], 0);
+        // Then the 8 moves to uncover the 5.
+        assert_eq!(
+            g.hint(&HashSet::new()),
+            Some(Hint::Move {
+                from: Spot::Pile(0),
+                row: 1,
+                to: Spot::Pile(1),
+            })
+        );
+    }
+
+    #[test]
+    fn hints_draw_when_the_stock_holds_something_useful() {
+        let mut g = table();
+        g.piles[0] = pile(&[c(Clubs, 9)], 0);
+        g.stock = vec![c(Hearts, 8), c(Spades, 3)];
+        assert_eq!(g.hint(&HashSet::new()), Some(Hint::Draw));
+        assert!(!g.is_stuck(&HashSet::new()));
+    }
+
+    #[test]
+    fn stuck_when_only_shuffles_are_left() {
+        let mut g = table();
+        // A red 7 that could hop between two black 8s forever, a stock with nothing that fits,
+        // and a face-down card under one of the 8s that nothing can uncover.
+        g.piles[0] = pile(&[c(Hearts, 2), c(Clubs, 8), c(Hearts, 7)], 1);
+        g.piles[1] = pile(&[c(Spades, 8)], 0);
+        g.stock = vec![c(Diamonds, 12), c(Clubs, 4)];
+        assert_eq!(g.hint(&HashSet::new()), None);
+        assert!(g.is_stuck(&HashSet::new()));
+        // A king in the stock has an empty pile to go to.
+        g.stock.push(c(Hearts, 13));
+        assert!(!g.is_stuck(&HashSet::new()));
+    }
+
+    #[test]
+    fn taking_a_card_down_for_the_stock_does_not_bounce() {
+        let mut g = table();
+        g.foundations[foundation_for(Hearts)] = (1..=5)
+            .map(|r| c(Hearts, if r == 1 { 14 } else { r }))
+            .collect();
+        g.piles[0] = pile(&[c(Clubs, 2), c(Spades, 6)], 1);
+        g.stock = vec![c(Spades, 4)];
+        let down = Hint::Move {
+            from: Spot::Foundation(foundation_for(Hearts)),
+            row: 4,
+            to: Spot::Pile(0),
+        };
+        assert_eq!(g.hint(&HashSet::new()), Some(down));
+        g.move_cards(Spot::Foundation(foundation_for(Hearts)), 4, Spot::Pile(0))
+            .unwrap();
+        // Not straight back home: the 4 is waiting to go on it.
+        assert_eq!(g.hint(&HashSet::new()), Some(Hint::Draw));
+    }
+
+    #[test]
+    fn following_hints_always_ends() {
+        for draw in [Draw::One, Draw::Three] {
+            for _ in 0..300 {
+                let mut g = Game::shuffled(draw);
+                let mut seen = HashSet::from([g.table()]);
+                let mut steps = 0;
+                while let Some(hint) = g.hint(&seen) {
+                    match hint {
+                        Hint::Move { from, row, to } => g.move_cards(from, row, to).unwrap(),
+                        Hint::Draw => g.draw().unwrap(),
+                    }
+                    while g.finish_step() {}
+                    seen.insert(g.table());
+                    steps += 1;
+                    assert!(steps < 5000, "hints went round in circles");
+                }
+            }
+        }
     }
 
     #[test]

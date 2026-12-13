@@ -70,8 +70,10 @@ fit best: home to their foundation if they can, otherwise onto another pile.
 | `w` | Pick up the top waste card |
 | `f` | Send the held card to its foundation, or with nothing held, the first card that can go |
 | `d` or `Space` | Turn over stock cards (or turn the waste back over) |
-| `u` or `Backspace` | Undo, as far back as you like |
+| `u` or `Backspace` | Undo, as far back as you like. The cards fly back where they were |
+| `t` | Hint: outlines a useful move and names it in the status line |
 | arrows then `Enter` | Move a cursor over the table and pick with `Enter` (`h` `j` `k` `l` work too) |
+| `↑` `↓` while holding | Take one more card from the pile, or one fewer |
 | `Esc` | Put the held cards back |
 | `?` | Rules |
 | `r` | New deal (press twice, so you don't throw away a good deal) |
@@ -79,7 +81,7 @@ fit best: home to their foundation if they can, otherwise onto another pile.
 | `Ctrl+C` / `Ctrl+Q` | Quit right away |
 
 The mouse works too: click a card to pick it up, along with everything on top of it, then click
-where it should go. Click the stock to draw.
+where it should go, or drag the cards there. Click the stock to draw.
 
 Animations finish the moment you press a key, so fast players never have to wait.
 
@@ -90,7 +92,13 @@ Animations finish the moment you press a key, so fast players never have to wait
 - **Tall piles squeeze** to fit your terminal. Covered cards get two rows each when there's room,
   then one row with the label printed in the card's top edge, and stacks of face-down cards close
   up first.
-- **The header** counts your moves and keeps time from your first move.
+- **Hints** only suggest moves that get somewhere: sending cards home, turning a face-down card
+  over, freeing a spot for a king, or drawing when something in the stock fits. They never lead
+  back to a position you've already been in.
+- **When you're out of useful moves**, the status line says so. Undo and try another line, or
+  deal again; a new deal needs only one press then.
+- **The header** counts your moves and keeps time from your first move. The status line shows how
+  many cards are left in the stock, and which pass through it you're on.
 - **The stock** gets a new back design every deal: lattice, grid, frames, waves, dots or stripes.
   Got a favourite? Pin it with `card_back` in the config.
 
@@ -140,10 +148,10 @@ held = "orange"
 - **Colours** can be `"#RRGGBB"` or `"#RGB"` strings, or `0xRRGGBB` numbers.
 - **Greys you leave out** are worked out from `background` and `foreground`. Two lines are enough
   for a consistent theme, light or dark.
-- **Roles** are `red_suit`, `black_suit`, `held`, `warning`, `highlight`, `text_muted`,
+- **Roles** are `red_suit`, `black_suit`, `held`, `hint`, `warning`, `highlight`, `text_muted`,
   `text_subtle`, `shadow`, `rule`, `card_face`, `card_back`, `card_back_pattern`, `card_border`
   and `card_focus`. By default hearts and diamonds use `red`, spades and clubs `foreground`, held
-  cards (and the flash when you win) `purple`, and warnings `orange`.
+  cards (and the flash when you win) `purple`, hints `blue`, and warnings `orange`.
 - **`--draw`** on the command line overrides the config's `draw` for that run.
 - **Changes** take effect the next time you start the game. A broken config stops Solitaire before
   the game opens, with a message naming the file and the key at fault.
