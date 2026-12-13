@@ -188,7 +188,8 @@ Solitaire has two siblings for your terminal, built on the same engine:
 
 - **[Scoundrel](https://github.com/JackDerksen/scoundrel)**, a solo dungeon crawl through 44
   cards, where monsters hit hard and weapons wear out.
-- **Golf**, a quick patience game: clear seven columns onto one pile, a rank up or down at a time.
+- **[Golf](https://github.com/JackDerksen/golf)**, a quick patience game: clear seven columns onto
+  one pile, a rank up or down at a time.
 
 ## Credits
 
