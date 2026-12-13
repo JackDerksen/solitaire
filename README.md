@@ -150,9 +150,11 @@ held = "orange"
 - **Greys you leave out** are worked out from `background` and `foreground`. Two lines are enough
   for a consistent theme, light or dark.
 - **Roles** are `red_suit`, `black_suit`, `held`, `hint`, `warning`, `highlight`, `text_muted`,
-  `text_subtle`, `shadow`, `rule`, `card_face`, `card_back`, `card_back_pattern`, `card_border`
-  and `card_focus`. By default hearts and diamonds use `red`, spades and clubs `foreground`, held
-  cards (and the flash when you win) `purple`, hints `blue`, and warnings `orange`.
+  `text_subtle`, `shadow`, `rule`, `card_face`, `card_back`, `card_back_pattern`, `card_border`,
+  `card_focus`, `progress_start`, `progress_end` and `progress_empty`. By default hearts and
+  diamonds use `red`, spades and clubs `foreground`, held cards (and the flash when you win)
+  `purple`, hints `blue` and warnings `orange`, and the header's progress squares fill from
+  `light_gray` to `purple` over `dark_gray`.
 - **`--draw`** on the command line overrides the config's `draw` for that run.
 - **Changes** take effect the next time you start the game. A broken config stops Solitaire before
   the game opens, with a message naming the file and the key at fault.
