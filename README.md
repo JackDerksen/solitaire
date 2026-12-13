@@ -149,7 +149,8 @@ held = "orange"
   the game opens, with a message naming the file and the key at fault.
 
 The palette keys match those of [Cloak](https://github.com/JackDerksen/cloak), so a Cloak theme's
-`[palette]` table can be pasted under `[theme]` as it is.
+`[palette]` table can be pasted under `[theme]` as it is, or Cloak can write Solitaire's theme for you
+once the config file exists.
 
 ## Strategy tips
 
